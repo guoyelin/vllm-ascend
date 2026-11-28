@@ -392,10 +392,47 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         _t_tensor = time.monotonic()
         hidden_size = self.model_config.get_hidden_size()
         hidden_states = result.tensor.view(-1, hidden_size)  # (rows_total, H)
-        # lm_head must not be called directly (ParallelLMHead.forward
-        # forces the sampler path); compute_logits is the standard
-        # interface present on both wrapper and monolithic models.
-        logits = model.compute_logits(hidden_states)  # (rows_total, V)
+        num_reqs = len(batch_meta.req_ids)
+        if len(batch_meta.num_accept_tokens) != num_reqs or len(batch_meta.top_id_ths) != num_reqs:
+            raise ValueError(
+                f"[LWD] unembed metadata requires one accepted count and rank list per request, got "
+                f"{len(batch_meta.num_accept_tokens)} counts and {len(batch_meta.top_id_ths)} rank lists "
+                f"for {num_reqs} requests"
+            )
+        keep_rows: list[int] = []
+        selected_ranks: list[int] = []
+        row_offset = 0
+        for req_id, accepted, ranks in zip(
+            batch_meta.req_ids,
+            batch_meta.num_accept_tokens,
+            batch_meta.top_id_ths,
+        ):
+            if not 0 <= accepted <= len(ranks):
+                raise ValueError(
+                    f"[LWD] invalid accepted count for request {req_id}: accepted={accepted}, rank_rows={len(ranks)}"
+                )
+            keep_rows.extend(range(row_offset, row_offset + accepted))
+            selected_ranks.extend(ranks[:accepted])
+            row_offset += len(ranks)
+        if row_offset != hidden_states.shape[0]:
+            raise ValueError(
+                f"[LWD] unembed metadata row mismatch: rank_rows={row_offset}, hidden_rows={hidden_states.shape[0]}"
+            )
+
+        logits = None
+        if selected_ranks:
+            selected_hidden_states = hidden_states
+            if len(keep_rows) != hidden_states.shape[0]:
+                device_indices = self._lwd_staging(
+                    "unembed_accepted_rows",
+                    dtype=torch.int64,
+                    min_capacity=1024,
+                ).stage_to_device(keep_rows, len(keep_rows))
+                selected_hidden_states = hidden_states.index_select(0, device_indices)
+            # lm_head must not be called directly (ParallelLMHead.forward
+            # forces the sampler path); compute_logits is the standard
+            # interface present on both wrapper and monolithic models.
+            logits = model.compute_logits(selected_hidden_states)  # (accepted_rows, V)
         _t_lm = time.monotonic()
         # L5 parity check: the first row's top-20 compared entrywise
         # against the cloud sampler's [layer-trace] top-20 — any rank
@@ -405,7 +442,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
                 lwd_layer_trace_enabled,
             )
 
-            if lwd_layer_trace_enabled() and logits.dim() == 2:
+            if logits is not None and lwd_layer_trace_enabled() and logits.dim() == 2:
                 row = logits[0].detach().float()
                 vals, tids = torch.topk(row, min(20, row.numel()))
                 lwd_logger.info(
@@ -417,12 +454,12 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         except Exception:  # noqa: BLE001
             pass
 
-        flat_ids = select_token_batch(logits, [r for ranks in batch_meta.top_id_ths for r in ranks])
+        flat_ids = select_token_batch(logits, selected_ranks) if selected_ranks else []
         sampled_token_ids = []
         off = 0
-        for accept, ranks in zip(batch_meta.num_accept_tokens, batch_meta.top_id_ths):
-            sampled_token_ids.append(flat_ids[off : off + accept])
-            off += len(ranks)
+        for accepted in batch_meta.num_accept_tokens:
+            sampled_token_ids.append(flat_ids[off : off + accepted])
+            off += accepted
         _t_sel = time.monotonic()
         # [Lwd][perf] Temporary probes attributing single-request latency:
         # post_recv = posting the irecv; wait_tensor = waiting for the

@@ -299,7 +299,7 @@ def _init(monkeypatch, config: LwdConfig, *, dp_identity: tuple[int, int] = (0, 
     lwd_host_channels.lwd_init_host_channels()
 
 
-def _edge_share_topology() -> LwdTopology:
+def _edge_share_topology(*, progress_mode: str = "poll") -> LwdTopology:
     """Two 1:1 edge/cloud pairs -- the multi-frontend shared-engine scene."""
     return LwdTopology.from_dict(
         {
@@ -309,6 +309,7 @@ def _edge_share_topology() -> LwdTopology:
                 "edges_num": 2,
                 "clouds_num": 2,
                 "data_plane_comm": "host",
+                "data_plane_host": {"progress_mode": progress_mode},
             },
             "feature_ctrl": {"enable_early_recv": False},
             "edges": [
@@ -597,10 +598,12 @@ def _runtime_add_connection() -> LwdDPConnection:
 
 def _run_edge_init_with_pair_zero_only(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    progress_mode: str = "poll",
 ) -> None:
     """Boot the shared edge engine with only pair 0 wired, as if the yaml
     that started it planned a single instance."""
-    topology = _edge_share_topology()
+    topology = _edge_share_topology(progress_mode=progress_mode)
     (pair_zero,) = topology.connections("edge", 0)
     _run_init(
         monkeypatch,
@@ -632,6 +635,23 @@ def test_runtime_add_builds_both_links_within_budget(
     # A replay is an idempotent True: no third pair of IOs.
     assert lwd_host_channels.lwd_add_runtime_connection(connection) is True
     assert len(ios) == 4
+    assert all(io.config.progress_mode == "poll" for io in ios.values())
+
+
+def test_wakeup_progress_mode_uses_the_cached_plan_for_runtime_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _run_edge_init_with_pair_zero_only(monkeypatch, progress_mode="wakeup")
+    ios = lwd_host_channels._UCX_IOS
+    assert all(io.config.progress_mode == "wakeup" for io in ios.values())
+
+    def fail_config_read() -> None:
+        raise AssertionError("runtime link addition must use the cached plan")
+
+    monkeypatch.setattr(lwd_host_channels, "_host_plane", fail_config_read)
+    assert lwd_host_channels.lwd_add_runtime_connection(_runtime_add_connection()) is True
+    assert len(ios) == 4
+    assert all(io.config.progress_mode == "wakeup" for io in ios.values())
 
 
 def test_runtime_add_refuses_when_the_budget_is_short(

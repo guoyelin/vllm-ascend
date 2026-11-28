@@ -120,8 +120,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
     # the HF config are immutable at runtime. Class-level defaults keep
     # instances built via __new__ (tests) from tripping on missing attrs.
     _lwd_up_layout_cached: LwdUpPayloadLayout | None = None
-    # Default per-stream state for instances built via __new__ (tests).
+    # Defaults for instances built via __new__ (tests).
     _lwd_h2d_verified = False
+    _lwd_down_mode = "rank_replay"
 
     def __init__(
         self,
@@ -130,6 +131,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         worker: LwdCloudWorker | None = None,
     ) -> None:
         super().__init__(vllm_config, device, worker)
+        lwd_config = vllm_config.lwd_config
+        assert lwd_config is not None
+        self._lwd_down_mode = lwd_config.topology.feature_ctrl.down_mode
         self._lwd_pending_down_payload = None
         self._lwd_request_connections: dict[str, ConnectionId] = {}
         self._lwd_h2d_copy_stream = None
@@ -1229,7 +1233,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         # Every TP rank collects its sampler/hidden state. Each connection's
         # payload is retained only on that connection's real channel endpoint.
         captured = None
-        if self.execute_model_state is not None:
+        if self._lwd_down_mode == "rank_replay" and self.execute_model_state is not None:
             # ExecuteModelState layout (see model_runner_v1.sample_tokens):
             # (scheduler_output, logits, spec_decode_metadata,
             #  spec_decode_common_attn_metadata, hidden_states,
@@ -1250,7 +1254,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             )
         self._lwd_captured_sampler_output = None
         output = super().sample_tokens(grammar_output)
-        if captured is not None and self._lwd_captured_sampler_output is not None:
+        if self._lwd_down_mode != "rank_replay":
+            self._lwd_pending_down_payload = None
+        elif captured is not None and self._lwd_captured_sampler_output is not None:
             payload = self._lwd_collect_down_payload(
                 captured[0],
                 captured[1],

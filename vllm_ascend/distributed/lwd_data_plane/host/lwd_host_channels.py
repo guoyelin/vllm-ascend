@@ -36,7 +36,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from vllm.config import get_current_vllm_config
@@ -112,6 +112,7 @@ class LwdHostLinkPlan:
     down_block_mb: int
     qos: LwdQosDataPlane
     sidecar: bool
+    progress_mode: Literal["poll", "wakeup"]
 
 
 def lwd_data_plane_comm() -> str:
@@ -419,6 +420,7 @@ def lwd_init_host_channels() -> None:
         down_block_mb=down_block_mb,
         qos=qos,
         sidecar=_sidecar,
+        progress_mode=_host_plane().progress_mode,
     )
     for conn in endpoint_conns:
         _require_data_port(conn)
@@ -532,6 +534,7 @@ def _build_connection_ios(conn: LwdDPConnection, listener: LwdUcxListener | None
                     ),
                     listener=listener,
                     transport_mode="daemon" if plan.sidecar else "embedded",
+                    progress_mode=plan.progress_mode,
                     traffic_class=plan.qos.traffic_class,
                     sl=plan.qos.sl,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,

@@ -89,6 +89,7 @@ class LwdNpuUcxChannelIoConfig:
     token: int = 0
     listener: LwdUcxListener | None = None
     transport_mode: Literal["embedded", "daemon"] = "embedded"
+    progress_mode: Literal["poll", "wakeup"] = "poll"
     traffic_class: int | None = None
     sl: int | None = None
     submit_wait_ready_s: float = 5.0
@@ -140,6 +141,7 @@ class LwdNpuUcxChannelIo:
             # wildcard; they serve purely as D2H staging (cycled via
             # acquire_staging/release_staging).
             pool_staging=(config.op == "send"),
+            progress_mode=config.progress_mode,
             traffic_class=config.traffic_class,
             sl=config.sl,
         )

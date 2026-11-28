@@ -96,8 +96,12 @@ def test_send_waits_for_the_producer_before_queueing(producer_stream) -> None:
     assert io._events == [("wait", producer_stream), ("put", 7)]
 
 
-def test_early_frame_capacity_is_passed_to_the_transport(monkeypatch) -> None:
-    """The old branch's 4096 early-frame budget must not fall back to 4."""
+@pytest.mark.parametrize("progress_mode", ["poll", "wakeup"])
+def test_transport_configuration_is_passed_to_the_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    progress_mode: str,
+) -> None:
+    """Transport settings must retain their configured values."""
     captured = {}
 
     class Config:
@@ -112,8 +116,10 @@ def test_early_frame_capacity_is_passed_to_the_transport(monkeypatch) -> None:
         up_block_mb=128,
         down_block_mb=32,
         token=1,
+        progress_mode=progress_mode,
     )
 
     ucx_io.LwdNpuUcxChannelIo(ucx_io.LwdChannelType.UP, object(), config)
 
     assert captured["early_max"] == 4096
+    assert captured["progress_mode"] == progress_mode
