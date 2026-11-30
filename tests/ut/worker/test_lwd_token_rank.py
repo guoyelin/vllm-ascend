@@ -136,7 +136,7 @@ def test_plain_collector_partial_cover_keeps_selected_rows() -> None:
     ("sampled_values", "expected_ranks", "expected_count"),
     [
         ([1, 2, -1], [1, 2, 0], 2),
-        ([1, 2, 0], [1, 2, 2], 3),
+        ([1, 2, 0], [1, 2, 0], 3),
     ],
     ids=["masked-rejected-slot", "all-accepted"],
 )

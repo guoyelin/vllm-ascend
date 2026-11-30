@@ -387,10 +387,33 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         _t_tensor = time.monotonic()
         hidden_size = self.model_config.get_hidden_size()
         hidden_states = result.tensor.view(-1, hidden_size)  # (rows_total, H)
-        # lm_head must not be called directly (ParallelLMHead.forward
-        # forces the sampler path); compute_logits is the standard
-        # interface present on both wrapper and monolithic models.
-        logits = model.compute_logits(hidden_states)  # (rows_total, V)
+        total_accepted = sum(batch_meta.num_accept_tokens)
+        replay_slice: tuple[int, int, int] | None = None
+        if (
+            total_accepted < hidden_states.shape[0]
+            and sum(accepted > 0 for accepted in batch_meta.num_accept_tokens) == 1
+        ):
+            row_offset = 0
+            for index, (accepted, ranks) in enumerate(zip(batch_meta.num_accept_tokens, batch_meta.top_id_ths)):
+                if accepted > 0:
+                    replay_slice = (index, row_offset, accepted)
+                    break
+                row_offset += len(ranks)
+
+        logits = None
+        if total_accepted == 0:
+            sampled_token_ids = [[] for _ in batch_meta.req_ids]
+        elif replay_slice is not None:
+            # A single accepted prefix is contiguous: slice before LM head without
+            # materializing indices or gathering hidden rows.
+            index, row_offset, accepted = replay_slice
+            logits = model.compute_logits(hidden_states[row_offset : row_offset + accepted])
+            sampled_token_ids = [[] for _ in batch_meta.req_ids]
+            sampled_token_ids[index] = select_token_batch(logits, batch_meta.top_id_ths[index][:accepted])
+        else:
+            # Full acceptance and multi-segment partial acceptance retain the
+            # original full-batch LM head and replay path.
+            logits = model.compute_logits(hidden_states)  # (rows_total, V)
         _t_lm = time.monotonic()
         # L5 parity check: the first row's top-20 compared entrywise
         # against the cloud sampler's [layer-trace] top-20 — any rank
@@ -400,7 +423,7 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
                 lwd_layer_trace_enabled,
             )
 
-            if lwd_layer_trace_enabled() and logits.dim() == 2:
+            if logits is not None and lwd_layer_trace_enabled() and logits.dim() == 2:
                 row = logits[0].detach().float()
                 vals, tids = torch.topk(row, min(20, row.numel()))
                 lwd_logger.info(
@@ -412,7 +435,8 @@ class LwdEdgeExecutionMixin(LwdStagingMixin):
         except Exception:  # noqa: BLE001
             pass
 
-        sampled_token_ids = replay_accepted_tokens(logits, batch_meta.top_id_ths, batch_meta.num_accept_tokens)
+        if logits is not None and replay_slice is None:
+            sampled_token_ids = replay_accepted_tokens(logits, batch_meta.top_id_ths, batch_meta.num_accept_tokens)
         _t_sel = time.monotonic()
         # [Lwd][perf] Temporary probes attributing single-request latency:
         # post_recv = posting the irecv; wait_tensor = waiting for the

@@ -13,6 +13,8 @@ suffice, no NPU required).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip(
@@ -20,7 +22,10 @@ torch = pytest.importorskip(
     reason="select_token_batch needs torch; rerun on a host with the training stack",
 )
 
+from vllm.config.lwd import LwdConnectionId  # noqa: E402
+
 from vllm_ascend.worker.lwd_edge_model.lwd_edge_execution import (  # noqa: E402
+    LwdEdgeExecutionMixin,
     replay_accepted_tokens,
 )
 from vllm_ascend.worker.lwd_edge_model.lwd_edge_model_runner import (  # noqa: E402
@@ -133,3 +138,116 @@ def test_replay_accepted_tokens_matches_all_row_replay(
 def test_replay_all_rejected_returns_aligned_empty_rows() -> None:
     logits = torch.tensor([[3, 2, 1], [2, 1, 0], [1, 0, -1]])
     assert replay_accepted_tokens(logits, [[0, 1], [2]], [0, 0]) == [[], []]
+
+
+class _ReceivedTensor:
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self.tensor = tensor
+
+    def record_stream(self, stream: object) -> None:
+        pass
+
+    def view(self, *shape: int) -> torch.Tensor:
+        return self.tensor.view(*shape)
+
+
+class _UnembedModel:
+    def __init__(self, logits: torch.Tensor) -> None:
+        self.logits = logits
+        self.compute_rows: list[int] = []
+        self.compute_calls = 0
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self.compute_calls += 1
+        rows = hidden_states[:, 0].to(torch.int64)
+        self.compute_rows.extend(rows.tolist())
+        return self.logits[rows]
+
+
+def _execute_unembed(
+    monkeypatch: pytest.MonkeyPatch,
+    logits: torch.Tensor,
+    accepted: list[int],
+    ranks: list[list[int]],
+) -> tuple[SimpleNamespace, _UnembedModel]:
+    req_ids = [f"req-{index}" for index in range(len(ranks))]
+    hidden_rows = sum(map(len, ranks))
+    hidden_states = torch.arange(hidden_rows, dtype=torch.float32).reshape(-1, 1)
+    future = SimpleNamespace(
+        wait_on_current_stream=lambda: None,
+        result=lambda: SimpleNamespace(tensor=_ReceivedTensor(hidden_states)),
+    )
+    model = _UnembedModel(logits)
+    runner = object.__new__(LwdEdgeExecutionMixin)
+    runner.worker = SimpleNamespace(comm_service=SimpleNamespace(submit_recv=lambda request: future))
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 1)
+    runner.get_model = lambda: model
+    runner._lwd_watermarked_output = lambda connection=None: SimpleNamespace()
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda: object()),
+        raising=False,
+    )
+    batch_meta = SimpleNamespace(
+        req_ids=req_ids,
+        num_accept_tokens=accepted,
+        top_id_ths=ranks,
+        recv_num_elements=hidden_states.numel(),
+        connection_id=LwdConnectionId(0, 0, 0),
+    )
+    return runner.execute_lwd_unembed(7, batch_meta), model
+
+
+@pytest.mark.parametrize(
+    ("accepted", "ranks", "expected_compute_rows"),
+    [
+        ([2], [[0, 1, 2]], [0, 1]),
+        ([0, 2, 0], [[0, 1], [0, 2, 1], [1]], [2, 3]),
+        ([2, 1], [[0, 1, 2], [2, 1]], [0, 1, 2, 3, 4]),
+        ([2, 2], [[0, 1], [2, 1]], [0, 1, 2, 3]),
+    ],
+    ids=[
+        "single-partial-slices-before-lm-head",
+        "single-nonempty-among-empty",
+        "multiple-nonempty-keeps-full-batch",
+        "all-accepted-keeps-full-batch",
+    ],
+)
+def test_unembed_accepted_fast_paths_match_full_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    accepted: list[int],
+    ranks: list[list[int]],
+    expected_compute_rows: list[int],
+) -> None:
+    logits = torch.tensor(
+        [
+            [10, 10, 0],
+            [3, 2, 1],
+            [7, 5, 6],
+            [4, 4, 4],
+            [8, 6, 4],
+            [1, 5, 3],
+        ]
+    )
+
+    output, model = _execute_unembed(monkeypatch, logits, accepted, ranks)
+
+    assert output.sampled_token_ids == replay_all_rows(logits, ranks, accepted)
+    assert model.compute_rows == expected_compute_rows
+    assert model.compute_calls == 1
+    assert output.req_ids == [f"req-{index}" for index in range(len(ranks))]
+
+
+def test_unembed_all_rejected_skips_lm_head_and_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logits = torch.tensor([[3, 2, 1], [2, 1, 0], [1, 0, -1]])
+    accepted = [0, 0]
+    ranks = [[0, 1], [2]]
+
+    output, model = _execute_unembed(monkeypatch, logits, accepted, ranks)
+
+    assert output.sampled_token_ids == [[], []]
+    assert model.compute_calls == 0
+    assert model.compute_rows == []
