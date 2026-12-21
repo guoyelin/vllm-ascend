@@ -204,3 +204,84 @@ def test_lmhead_tp_captures_trimmed_logits_and_routes_connections(monkeypatch) -
     assert [payload.connection.edge_id for payload in payloads] == [0, 1]
     assert [payload.req_ids for payload in payloads] == [["e0-a"], ["e1-b"]]
     assert [payload.hidden.tolist() for payload in payloads] == [[[2, 3]], [[6, 7]]]
+
+
+def test_spec_down_payloads_merge_connections_through_ascend_runner(
+    monkeypatch,
+) -> None:
+    runner = LwdAscendCloudModelRunnerV2.__new__(LwdAscendCloudModelRunnerV2)
+    state = LwdAscendCloudModelState.__new__(LwdAscendCloudModelState)
+
+    def compute_logits(hidden_states: torch.Tensor) -> torch.Tensor:
+        return torch.tensor([[0.0, 3.0, 1.0, 2.0]]).repeat(hidden_states.shape[0], 1)
+
+    state.model = SimpleNamespace(compute_logits=compute_logits)
+    state._lwd_sample_logits = None
+    runner.model_state = state
+    runner._lwd_down_builder = LwdDownPayloadBuilder(torch.device("cpu"))
+    runner.max_num_reqs = 2
+    runner.decode_query_len = 3
+    runner.worker = SimpleNamespace(
+        _lwd_connections=[
+            LwdConnectionId(0, 0, 0),
+            LwdConnectionId(1, 0, 0),
+        ]
+    )
+    sampler_output = SamplerOutput(
+        sampled_token_ids=torch.tensor([[1, 2, -1], [3, 2, -1]]),
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=torch.tensor([2, 2], dtype=torch.int32),
+        num_rejected=torch.tensor([1, 1], dtype=torch.int32),
+    )
+    runner.sampler = Mock()
+    runner.rejection_sampler = Mock(return_value=sampler_output)
+    runner.speculator = SimpleNamespace(draft_logits=None)
+    batch = SimpleNamespace(
+        logits_indices=torch.tensor([0, 1, 2, 3]),
+        req_ids=["e0-a", "e1-b"],
+        idx_mapping_np=np.array([0, 1]),
+        num_draft_tokens=3,
+        num_draft_tokens_per_req=np.array([2, 1], dtype=np.int32),
+    )
+    staged_sources = []
+    events = []
+
+    def record_staging(src: np.ndarray, n: int) -> torch.Tensor:
+        assert n == src.size
+        staged_sources.append(src.copy())
+        return torch.from_numpy(src.copy())
+
+    def make_event() -> SimpleNamespace:
+        event = SimpleNamespace(record=lambda: None)
+        events.append(event)
+        return event
+
+    monkeypatch.setattr(
+        runner._lwd_down_builder._index_staging,
+        "stage_to_device",
+        record_staging,
+    )
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: True)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.lwd.model_runner.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=False, rank_in_group=0),
+    )
+    monkeypatch.setattr("torch.cuda.Event", make_event)
+
+    runner.sample(torch.arange(8, dtype=torch.float32).view(4, 2), batch, None)
+
+    assert len(staged_sources) == 1
+    assert staged_sources[0].size == 16
+    assert len(events) == 1
+    payloads = runner.take_lwd_pending_down_payload()
+    assert payloads is not None
+    assert [payload.connection.edge_id for payload in payloads] == [0, 1]
+    assert [payload.req_ids for payload in payloads] == [["e0-a"], ["e1-b"]]
+    assert [payload.hidden.tolist() for payload in payloads] == [
+        [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]],
+        [[6.0, 7.0]],
+    ]
+    assert [payload.meta_dev.tolist() for payload in payloads] == [[0, 2, 0, 2], [1, 1]]
+    assert [payload.seg_lens_host for payload in payloads] == [[3], [1]]
+    assert payloads[0].ready_event is payloads[1].ready_event is events[0]
